@@ -22,7 +22,7 @@ jobs:
       # Ключ подписи не хранится в репозитории. Если в настройках репозитория
       # заданы секреты (Settings → Secrets and variables → Actions):
       #   FORGE_KEYSTORE_BASE64, FORGE_STORE_PASSWORD, FORGE_KEY_ALIAS, FORGE_KEY_PASSWORD
-      # — APK подпишется релизным ключом. Иначе — debug-подписью.
+      # — APK подпишется релизным ключом. Иначе — debug-ключом.
       - name: Decode signing keystore
         env:
           FORGE_KEYSTORE_BASE64: ${{ secrets.FORGE_KEYSTORE_BASE64 }}
@@ -44,13 +44,14 @@ jobs:
             echo "Секреты подписи не заданы — APK будет подписан debug-ключом"
           fi
 
-      - name: Build
-        run: gradle assembleRelease --no-daemon --stacktrace
+      - name: Test, lint and build
+        run: gradle testDebugUnitTest lintDebug assembleRelease --no-daemon --stacktrace
 
-      - name: Rename APK
+      - name: Rename and inspect APK signature
         run: |
           mkdir -p out
           cp app/build/outputs/apk/release/*.apk out/MtzForge-${{ github.run_number }}.apk
+          keytool -printcert -jarfile out/MtzForge-${{ github.run_number }}.apk | grep -E "SHA256|Owner|Issuer" || true
 
       - uses: actions/upload-artifact@v4
         with:

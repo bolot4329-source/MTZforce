@@ -19,6 +19,8 @@ import com.bluequark.mtzforge.core.PsdReader
 import com.bluequark.mtzforge.core.Raster
 import com.bluequark.mtzforge.core.ThemeIcon
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,6 +31,12 @@ import java.io.File
 enum class Origin(val title: String) {
     PSD("из PSD"), MTZ("из темы"), PNG("PNG"),
     SYSTEM("текущий значок приложения"), SHARE("пункт меню «Поделиться»")
+}
+
+enum class IconFilter(val title: String) {
+    ALL("Все"),
+    MODIFIED("Изменённые"),
+    UNMATCHED("Без приложения"),
 }
 
 /** Один значок в редакторе. */
@@ -84,6 +92,10 @@ data class UiState(
     val openItemId: Long? = null,            // открыть карточку этого значка
     val lastThemePath: String? = null,       // последняя тема, сохранённая в «Загрузки»
     val diag: List<DiagRow>? = null,         // результат проверки значков
+    val searchQuery: String = "",
+    val filter: IconFilter = IconFilter.ALL,
+    val themeStatus: ThemeManagerStatus? = null,
+    val themeUpdateAlert: ApplyResult.ThemesUpdatedNoApi? = null,
 )
 
 /** Строка проверки: что система показывает сейчас и что в нашей теме. */
@@ -91,20 +103,144 @@ class DiagRow(val title: String, val where: String, val system: ImageBitmap?, va
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val _state = MutableStateFlow(UiState())
+    private val _state = MutableStateFlow(UiState(lastThemePath = ThemeApply.getLastThemePath(app)))
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var nextId = 1L
     private var base: MtzTheme? = null
+    private var basePkgs: Set<String> = emptySet()
+    private var saveJob: Job? = null
+    private var draftReady = false
     private val ctx get() = getApplication<Application>()
 
     init {
-        viewModelScope.launch(Dispatchers.IO) { loadApps() }
+        refreshThemeStatus()
         ThemeApply.ensureKeeper(app)
+        viewModelScope.launch(Dispatchers.IO) { loadApps() }
+        restoreDraft()
     }
 
     fun consumeMessage() = _state.update { it.copy(message = null) }
     fun consumeOpenItem() = _state.update { it.copy(openItemId = null) }
+    fun dismissThemeUpdateAlert() = _state.update { it.copy(themeUpdateAlert = null) }
+
+    fun refreshThemeStatus() {
+        val status = ThemeApply.inspectThemeManager(ctx)
+        _state.update { it.copy(themeStatus = status) }
+    }
+
+    fun setSearchQuery(q: String) = _state.update { it.copy(searchQuery = q) }
+    fun setFilter(f: IconFilter) = _state.update { it.copy(filter = f) }
+
+    private fun scheduleSaveDraft(force: Boolean = false) {
+        if (force) draftReady = true
+        if (!draftReady) return
+        saveJob?.cancel()
+        saveJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(500)
+            try {
+                val s = _state.value
+                if (s.icons.isEmpty() && s.baseTitle == null && s.swaps.isEmpty()) {
+                    ProjectStore.clearAll(ctx)
+                } else {
+                    ProjectStore.save(ctx, s, basePkgs)
+                }
+            } catch (_: Exception) { }
+        }
+    }
+
+    private fun restoreDraft() {
+        viewModelScope.launch(Dispatchers.Default) {
+            val snap = try { ProjectStore.load(ctx) } catch (_: Exception) { null }
+            if (snap == null) {
+                draftReady = true
+                return@launch
+            }
+            if (!snap.hasBaseMtz && snap.customIcons.isEmpty()) {
+                _state.update {
+                    it.copy(
+                        title = snap.title,
+                        author = snap.author,
+                        outSize = snap.outSize,
+                        psdMode = snap.psdMode,
+                    )
+                }
+                draftReady = true
+                return@launch
+            }
+            _state.update { it.copy(busy = "Восстанавливаю черновик…", progress = null) }
+            try {
+                val restored = mutableListOf<IconItem>()
+                if (snap.hasBaseMtz) {
+                    val file = ProjectStore.baseMtzFile(ctx)
+                    val theme = MtzTheme.read(file)
+                    base = theme
+                    val bIcons = theme.appIcons()
+                    basePkgs = bIcons.map { it.pkg }.toSet()
+                    val overrideByBase = snap.mtzOverrides.associateBy { it.basePkg }
+                    bIcons.forEachIndexed { idx, ti ->
+                        if (ti.pkg in snap.removedBasePkgs) return@forEachIndexed
+                        if (idx % 20 == 0) _state.update { it.copy(progress = idx.toFloat() / bIcons.size.coerceAtLeast(1)) }
+                        val ov = overrideByBase[ti.pkg]
+                        val bytes = ov?.replacedFile?.let { fn ->
+                            val f = ProjectStore.iconFile(ctx, fn)
+                            if (f.exists()) f.readBytes() else null
+                        } ?: ti.png
+                        try {
+                            val item = makeItem(
+                                name = ti.pkg,
+                                raster = AndroidPng.decode(bytes),
+                                origin = Origin.MTZ,
+                                pkg = if (ov != null) ov.pkg else ti.pkg,
+                                basePkg = ti.pkg,
+                                auto = false
+                            ).copy(
+                                replaced = ov?.replacedFile != null,
+                                overrides = ov?.overrides ?: emptyMap(),
+                            )
+                            restored += item
+                        } catch (_: Exception) { }
+                    }
+                }
+                for (ci in snap.customIcons) {
+                    val f = ProjectStore.iconFile(ctx, ci.file)
+                    if (!f.exists()) continue
+                    try {
+                        val item = makeItem(
+                            name = ci.name,
+                            raster = AndroidPng.decode(f.readBytes()),
+                            origin = ci.origin,
+                            pkg = ci.pkg,
+                            basePkg = null,
+                            auto = ci.autoMatched
+                        ).copy(
+                            overrides = ci.overrides,
+                            component = ci.component,
+                        )
+                        restored += item
+                    } catch (_: Exception) { }
+                }
+                _state.update { s ->
+                    s.copy(
+                        icons = restored,
+                        title = snap.title,
+                        author = snap.author,
+                        outSize = snap.outSize,
+                        psdName = snap.psdName,
+                        baseTitle = snap.baseTitle,
+                        psdMode = snap.psdMode,
+                        swaps = snap.swaps,
+                        message = if (restored.isNotEmpty()) "Восстановлен черновик (${restored.size} зн.)" else null
+                    )
+                }
+            } catch (_: Exception) {
+                ProjectStore.clearAll(ctx)
+            } finally {
+                _state.update { it.copy(busy = null, progress = null) }
+                draftReady = true
+            }
+        }
+    }
 
     /**
      * Взять текущий значок приложения (component == null) или экрана «Поделиться» (component задан)
@@ -116,7 +252,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return@task
         }
         val pm = ctx.packageManager
-        // для пункта «Поделиться» — тот значок, что показывает само меню (с учётом иконки фильтра)
         val d = if (component != null) ShareIcons.resolve(pm, component)?.loadIcon(pm) ?: pm.getActivityIcon(component)
         else pm.getApplicationIcon(key)
         val bmp = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
@@ -133,11 +268,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 message = "Значок добавлен в тему: меняйте цвета, дорисуйте или замените на PNG"
             )
         }
+        scheduleSaveDraft()
     }
-    fun setPsdMode(m: PsdReader.Mode) = _state.update { it.copy(psdMode = m) }
-    fun setTitle(t: String) = _state.update { it.copy(title = t) }
-    fun setAuthor(a: String) = _state.update { it.copy(author = a) }
-    fun setOutSize(s: Int) = _state.update { it.copy(outSize = s) }
+
+    fun setPsdMode(m: PsdReader.Mode) {
+        _state.update { it.copy(psdMode = m) }
+        scheduleSaveDraft()
+    }
+
+    fun setTitle(t: String) {
+        _state.update { it.copy(title = t) }
+        scheduleSaveDraft()
+    }
+
+    fun setAuthor(a: String) {
+        _state.update { it.copy(author = a) }
+        scheduleSaveDraft()
+    }
+
+    fun setOutSize(s: Int) {
+        _state.update { it.copy(outSize = s) }
+        scheduleSaveDraft()
+    }
 
     fun appLabel(pkg: String?): String? = pkg?.let { p -> _state.value.apps.firstOrNull { it.pkg == p }?.label }
 
@@ -155,12 +307,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return uri.lastPathSegment?.substringAfterLast('/') ?: "file"
     }
 
-    private fun copyToCache(uri: Uri, name: String): File {
-        val f = File(ctx.cacheDir, name)
+    private fun copyUriTo(uri: Uri, target: File): File {
+        target.parentFile?.mkdirs()
         ctx.contentResolver.openInputStream(uri)?.use { input ->
-            f.outputStream().use { input.copyTo(it, 1 shl 16) }
+            target.outputStream().use { input.copyTo(it, 1 shl 16) }
         } ?: throw IllegalStateException("Не удалось открыть файл")
-        return f
+        return target
     }
 
     private fun task(busy: String, block: suspend () -> Unit) {
@@ -190,7 +342,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadPsd(uri: Uri) = task("Читаю PSD…") {
         val name = displayName(uri)
-        val file = copyToCache(uri, "source.psd")
+        val file = copyUriTo(uri, File(ctx.cacheDir, "source.psd"))
         val newItems = mutableListOf<IconItem>()
         val res = try {
             PsdReader(file).read(
@@ -220,18 +372,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             )
         }
+        scheduleSaveDraft(force = true)
     }
 
     fun loadBaseMtz(uri: Uri) = task("Открываю тему…") {
         val name = displayName(uri)
-        val file = copyToCache(uri, "base.mtz")
+        val file = copyUriTo(uri, ProjectStore.baseMtzFile(ctx))
         val theme = MtzTheme.read(file)
         base = theme
-        val existing = _state.value.icons.mapNotNull { it.pkg }.toSet()
         val baseIcons = theme.appIcons()
+        basePkgs = baseIcons.map { it.pkg }.toSet()
+        val existing = _state.value.icons.filter { it.origin != Origin.MTZ }.mapNotNull { it.pkg }.toSet()
         val items = baseIcons.filter { it.pkg !in existing }.mapIndexedNotNull { i, ti ->
-            _state.update { it.copy(progress = i.toFloat() / baseIcons.size.coerceAtLeast(1)) }
-            try { makeItem(ti.pkg, AndroidPng.decode(ti.png), Origin.MTZ, ti.pkg, ti.pkg, false) } catch (e: Exception) { null }
+            if (i % 10 == 0) _state.update { it.copy(progress = i.toFloat() / baseIcons.size.coerceAtLeast(1)) }
+            try { makeItem(ti.pkg, AndroidPng.decode(ti.png), Origin.MTZ, ti.pkg, ti.pkg, false) } catch (_: Exception) { null }
         }
         _state.update { s ->
             s.copy(
@@ -241,11 +395,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 message = "Тема-основа: ${theme.title ?: name} · значков в ней: ${baseIcons.size}"
             )
         }
+        scheduleSaveDraft(force = true)
     }
 
     fun clearBase() {
         base = null
+        basePkgs = emptySet()
+        ProjectStore.clearBase(ctx)
         _state.update { s -> s.copy(baseTitle = null, icons = s.icons.filter { it.origin != Origin.MTZ }) }
+        scheduleSaveDraft()
     }
 
     fun addPngs(uris: List<Uri>) = task("Добавляю картинки…") {
@@ -255,7 +413,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@mapNotNull null
                 val (pkg, auto) = matchPackage(n)
                 makeItem(n, AndroidPng.decode(bytes), Origin.PNG, pkg, null, auto)
-            } catch (e: Exception) { null }
+            } catch (_: Exception) { null }
         }
         val pkgs = items.mapNotNull { it.pkg }.toSet()
         _state.update { s ->
@@ -264,6 +422,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 message = "Добавлено картинок: ${items.size}" + items.count { it.pkg == null }.let { if (it > 0) ", выберите для них приложение (значки с красной подписью)" else "" }
             )
         }
+        scheduleSaveDraft(force = true)
     }
 
     fun replaceWithPng(id: Long, uri: Uri) = task("Заменяю значок…") {
@@ -278,38 +437,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------------ правка
 
-    private fun updateItem(id: Long, f: (IconItem) -> IconItem) =
+    private fun updateItem(id: Long, f: (IconItem) -> IconItem) {
         _state.update { s -> s.copy(icons = s.icons.map { if (it.id == id) f(it) else it }) }
+        scheduleSaveDraft()
+    }
 
     /** Цвет номер index у одного значка (0 — фон, 1 — логотип, дальше дополнительные). */
     fun setOverride(id: Long, index: Int, c: Int?) = updateItem(id) {
         it.copy(overrides = if (c == null) it.overrides - index else it.overrides + (index to c))
     }
+
     fun resetColors(id: Long) = updateItem(id) { it.copy(overrides = emptyMap()) }
 
     /** Цвет номер index у всех значков (например, фон всем). */
-    fun setAllIndex(index: Int, c: Int?) = _state.update { s ->
-        s.copy(icons = s.icons.map { if (index >= it.colors.palette.size) it else it.copy(overrides = if (c == null) it.overrides - index else it.overrides + (index to c)) })
+    fun setAllIndex(index: Int, c: Int?) {
+        _state.update { s ->
+            s.copy(icons = s.icons.map { if (index >= it.colors.palette.size) it else it.copy(overrides = if (c == null) it.overrides - index else it.overrides + (index to c)) })
+        }
+        scheduleSaveDraft()
     }
 
     /** Заменить цвет темы во всех значках, где он встречается. */
-    fun setSwap(source: Int, c: Int?) = _state.update { s ->
-        // убираем и близкие старые ключи: цвета темы немного «плывут» при пересчёте
-        val cleaned = s.swaps.filterKeys { IconRecolor.dist(it, source) > IconRecolor.THEME_MATCH }
-        s.copy(swaps = if (c == null) cleaned else cleaned + (source to c))
+    fun setSwap(source: Int, c: Int?) {
+        _state.update { s ->
+            val cleaned = s.swaps.filterKeys { IconRecolor.dist(it, source) > IconRecolor.THEME_MATCH }
+            s.copy(swaps = if (c == null) cleaned else cleaned + (source to c))
+        }
+        scheduleSaveDraft()
     }
 
-    /** Пара «основной + дополнительный», как на примерах. */
-    fun applyPair(main: Int, accent: Int) = _state.update { s ->
-        val theme = IconRecolor.themePalette(s.icons.map { it.colors })
-        var sw = s.swaps
-        fun put(src: Int, c: Int) { sw = sw.filterKeys { IconRecolor.dist(it, src) > IconRecolor.THEME_MATCH } + (src to c) }
-        theme.main?.let { put(it, main) }
-        theme.accent?.let { put(it, accent) }
-        s.copy(swaps = sw, message = if (theme.accent == null) "Дополнительный цвет в значках не найден — изменён только основной" else null)
+    /** Пара «основной + дополнительный». */
+    fun applyPair(main: Int, accent: Int) {
+        _state.update { s ->
+            val theme = IconRecolor.themePalette(s.icons.map { it.colors })
+            var sw = s.swaps
+            fun put(src: Int, c: Int) { sw = sw.filterKeys { IconRecolor.dist(it, src) > IconRecolor.THEME_MATCH } + (src to c) }
+            theme.main?.let { put(it, main) }
+            theme.accent?.let { put(it, accent) }
+            s.copy(swaps = sw, message = if (theme.accent == null) "Дополнительный цвет в значках не найден — изменён только основной" else null)
+        }
+        scheduleSaveDraft()
     }
 
-    fun resetAllColors() = _state.update { s -> s.copy(swaps = emptyMap(), icons = s.icons.map { it.copy(overrides = emptyMap()) }) }
+    fun resetAllColors() {
+        _state.update { s -> s.copy(swaps = emptyMap(), icons = s.icons.map { it.copy(overrides = emptyMap()) }) }
+        scheduleSaveDraft()
+    }
 
     /** Значок в полном размере с текущими цветами — для редактора рисования. */
     fun fullRender(id: Long): Raster? {
@@ -330,20 +503,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val p = pkg.trim()
         if (p.isEmpty()) return
         _state.update { s ->
-            // у одного приложения может быть только один значок
             val others = s.icons.filter { it.id != id && it.pkg == p }
             s.copy(
                 icons = s.icons.filter { o -> others.none { it.id == o.id } }.map { if (it.id == id) it.copy(pkg = p, autoMatched = false) else it },
                 message = if (others.isNotEmpty()) "Прежний значок для $p убран" else null
             )
         }
+        scheduleSaveDraft()
     }
 
-    fun remove(id: Long) = _state.update { s -> s.copy(icons = s.icons.filter { it.id != id }) }
+    fun remove(id: Long) {
+        _state.update { s -> s.copy(icons = s.icons.filter { it.id != id }) }
+        scheduleSaveDraft()
+    }
 
     fun clearAll() {
         base = null
-        _state.update { s -> s.copy(icons = emptyList(), psdName = null, baseTitle = null, swaps = emptyMap()) }
+        basePkgs = emptySet()
+        saveJob?.cancel()
+        ProjectStore.clearAll(ctx)
+        _state.update { s ->
+            s.copy(
+                icons = emptyList(),
+                psdName = null,
+                baseTitle = null,
+                swaps = emptyMap(),
+                searchQuery = "",
+                filter = IconFilter.ALL,
+            )
+        }
     }
 
     // ------------------------------------------------------------------ экспорт
@@ -356,7 +544,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val theme = base
         val size = s.outSize
         val pm = ctx.packageManager
-        // последний значок для пакета побеждает
         val withPkg = s.icons.filter { it.pkg != null }.reversed().distinctBy { it.pkg }.reversed()
         val toWrite = withPkg.filter { theme == null || it.origin != Origin.MTZ || it.modified || it.colorMap(s.swaps).isNotEmpty() }
         val explicitKeys = withPkg.mapNotNull { it.pkg }.toSet()
@@ -370,12 +557,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val key = item.pkg!!
             val owner = ownerOf(key)
             icons += ThemeIcon(key, png, owner)
-            // Значок приложения: HyperOS ищет его и по имени каждого экрана-ярлыка.
-            // У приложений, где ярлык — отдельный экран со своим значком (ВКонтакте), иначе не сработает.
             if (owner == null && '#' !in key) {
                 for (k in ShareIcons.launcherKeys(pm, key)) if (k != key && k !in explicitKeys) icons += ThemeIcon(k, png, key)
             }
-            // Пункт «Поделиться» со своим значком: подменяем сам ресурс значка внутри приложения.
             val cn = item.component?.let { android.content.ComponentName.unflattenFromString(it) }
             if (cn != null) {
                 val info = ShareIcons.classify(ctx, cn)
@@ -383,11 +567,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (info.kind == ShareKind.VECTOR) notes += "«${item.name}»: векторный значок, HyperOS может его не заменить"
             }
         }
-        val basePkgs = theme?.appIcons()?.map { it.pkg }?.toSet() ?: emptySet()
-        val removed = basePkgs - explicitKeys - icons.map { it.pkg }.toSet()
+        val bPkgs = theme?.appIcons()?.map { it.pkg }?.toSet() ?: emptySet()
+        val removed = bPkgs - explicitKeys - icons.map { it.pkg }.toSet()
         val preview = if (withPkg.isEmpty()) null else AndroidPng.encode(Raster.grid(
             withPkg.take(24).map { it.render(it.thumb, s.swaps) },
-            cols = 4, cell = 128, gap = 22, background = 0xFF0E0E10.toInt()
+            cols = 4, cell = 128, gap = 22, background = 0xFF0E1116.toInt()
         ))
         _state.update { it.copy(progress = null) }
         val modules = sys.buildModules { msg -> _state.update { st -> st.copy(busy = msg) } } + shareModules
@@ -398,8 +582,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun summary(b: Built, prefix: String): String =
         prefix + " Значков: ${b.icons}" +
-                (if (b.modules > 0) ", картинок внутри приложений: ${b.modules}" else "") +
-                (if (base != null) " (+ ${b.fromBase} без изменений из темы)" else "") +
+                (if (b.modules > 0) ", внутри приложений: ${b.modules}" else "") +
+                (if (base != null) " (+ ${b.fromBase} из основы)" else "") +
                 (if (b.skipped > 0) "\nПропущено без приложения: ${b.skipped}" else "") +
                 b.notes.take(3).joinToString("") { "\n$it" }
 
@@ -413,21 +597,60 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun exportAndApply(sys: SysViewModel) = task("Собираю MTZ…") {
         var built: Built? = null
         val path = ThemeApply.saveToDownloads(ctx, _state.value.title) { out -> built = buildTheme(out, sys) }
-        val opened = ThemeApply.apply(ctx, path)
+        val result = ThemeApply.apply(ctx, path)
+        val status = ThemeApply.inspectThemeManager(ctx)
         val b = built
-        _state.update {
-            it.copy(
-                lastThemePath = path,
-                message = (if (b != null) summary(b, "Тема сохранена: Загрузки/${ThemeApply.FOLDER}.") else "Тема сохранена.") +
-                        if (opened) "\nОткрываю «Темы» — подтвердите применение. Если открылся выбор файла — выберите его в Загрузки/${ThemeApply.FOLDER}." else
-                            "\nНе удалось открыть «Темы» напрямую. Импортируйте файл вручную: Темы → Профиль → Импорт."
-            )
+        val baseMsg = if (b != null) summary(b, "Сохранено в Загрузки/${ThemeApply.FOLDER}.") else "Тема сохранена."
+        when (result) {
+            ApplyResult.Opened -> {
+                _state.update {
+                    it.copy(
+                        lastThemePath = path,
+                        themeStatus = status,
+                        message = "$baseMsg\nОткрываю «Темы» — подтвердите применение."
+                    )
+                }
+            }
+            is ApplyResult.ThemesUpdatedNoApi -> {
+                _state.update {
+                    it.copy(
+                        lastThemePath = path,
+                        themeStatus = status,
+                        themeUpdateAlert = result,
+                        message = baseMsg
+                    )
+                }
+            }
+            ApplyResult.ThemesNotInstalled -> {
+                _state.update {
+                    it.copy(
+                        lastThemePath = path,
+                        themeStatus = status,
+                        message = "$baseMsg\nНа телефоне не найдено системное приложение Xiaomi «Темы»."
+                    )
+                }
+            }
+            is ApplyResult.Failed -> {
+                _state.update {
+                    it.copy(
+                        lastThemePath = path,
+                        themeStatus = status,
+                        message = "$baseMsg\nНе удалось открыть «Темы»: ${result.reason}"
+                    )
+                }
+            }
         }
     }
 
     fun reapplyLast() {
         val p = _state.value.lastThemePath ?: return
-        if (!ThemeApply.apply(ctx, p)) _state.update { it.copy(message = "Не удалось открыть «Темы»") }
+        val status = ThemeApply.inspectThemeManager(ctx)
+        when (val r = ThemeApply.apply(ctx, p)) {
+            ApplyResult.Opened -> _state.update { it.copy(themeStatus = status) }
+            is ApplyResult.ThemesUpdatedNoApi -> _state.update { it.copy(themeStatus = status, themeUpdateAlert = r) }
+            ApplyResult.ThemesNotInstalled -> _state.update { it.copy(themeStatus = status, message = "Системное приложение «Темы» не найдено") }
+            is ApplyResult.Failed -> _state.update { it.copy(themeStatus = status, message = "Не удалось открыть «Темы»: ${r.reason}") }
+        }
     }
 
     // ------------------------------------------------------------------ проверка значков
@@ -444,7 +667,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val cn = item.component?.let { android.content.ComponentName.unflattenFromString(it) }
             val kind = cn?.let { ShareIcons.classify(ctx, it).kind }
             val full = item.render(item.thumb, s.swaps).scaleTo(64, 64)
-            // адаптивный значок система рисует нашей картинкой в центральных 2/3
             val ours = if (kind == ShareKind.ADAPTIVE) Raster(64, 64).also { it.drawOver(full.scaleTo(43, 43), 10, 10) } else full
             var where = "—"
             val d = try {
@@ -461,7 +683,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     if (comp != null) pm.getActivityIcon(comp) else pm.getApplicationIcon(key)
                 }
-            } catch (e: Exception) { null }
+            } catch (_: Exception) { null }
             val sys = d?.let {
                 val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
                 it.setBounds(0, 0, 64, 64); it.draw(Canvas(bmp))
@@ -482,7 +704,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closeDiag() = _state.update { it.copy(diag = null) }
 
-    /** Средняя разница цвета в центре двух значков 64×64 (0 — одинаковые). Края не считаем: там маска формы значков. */
+    /** Средняя разница цвета в центре двух значков 64×64 (0 — одинаковые). */
     private fun iconDiff(a: Raster, b: Raster): Double {
         var sum = 0.0; var n = 0
         for (i in a.pixels.indices) {
@@ -502,13 +724,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------------ приложения
 
-    /** Пакет приложения для имени значка экрана (null — имя и есть пакет). */
     private fun ownerOf(key: String): String? {
         if ('#' in key) return key.substringBefore('#')
-        // имя экрана кончается на имя класса с заглавной буквы; иначе это имя пакета (пусть и не установленного)
         if (key.substringAfterLast('.').firstOrNull()?.isUpperCase() != true) return null
         val pm = ctx.packageManager
-        fun installed(p: String) = try { pm.getPackageInfo(p, 0); true } catch (e: Exception) { false }
+        fun installed(p: String) = try { pm.getPackageInfo(p, 0); true } catch (_: Exception) { false }
         if (installed(key)) return null
         var k = key
         while ('.' in k) {
@@ -524,14 +744,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val list = try {
             pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
-        } catch (e: Exception) { emptyList() }
-        // если у пакета несколько значков на рабочем столе (Телефон и Контакты в com.android.contacts),
-        // каждый получает своё имя: пакет.Активность — так их различают темы MIUI/HyperOS
+        } catch (_: Exception) { emptyList() }
         val multi = list.groupBy { it.activityInfo.packageName }.filterValues { it.size > 1 }.keys
         val perActivity = list.distinctBy { it.activityInfo.packageName + "/" + it.activityInfo.name }.map { ri ->
             val pkg = if (ri.activityInfo.packageName in multi) IconRecolor.themeIconName(ri.activityInfo.packageName, ri.activityInfo.name)
             else ri.activityInfo.packageName
-            val label = try { ri.loadLabel(pm).toString() } catch (e: Exception) { pkg }
+            val label = try { ri.loadLabel(pm).toString() } catch (_: Exception) { pkg }
             val icon = try {
                 val d = ri.loadIcon(pm)
                 val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
@@ -539,19 +757,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 d.setBounds(0, 0, 96, 96)
                 d.draw(c)
                 bmp.asImageBitmap()
-            } catch (e: Exception) { null }
+            } catch (_: Exception) { null }
             AppInfo(label, pkg, icon)
         }
-        // и общий значок пакета — его HyperOS берёт, если у экрана нет своего
         val packageLevel = multi.mapNotNull { p ->
             try {
                 val ai = pm.getApplicationInfo(p, 0)
                 AppInfo(ai.loadLabel(pm).toString() + " (общий значок)", p, perActivity.firstOrNull { it.pkg.startsWith(p) }?.icon)
-            } catch (e: Exception) { null }
+            } catch (_: Exception) { null }
         }
         val apps = (perActivity + packageLevel).sortedBy { it.label.lowercase() }
         _state.update { s ->
-            // доподбираем пакеты для уже загруженных значков
             val fixed = s.icons.map { ic ->
                 if (ic.pkg != null) ic else {
                     val (p, auto) = matchPackage(ic.name, apps)

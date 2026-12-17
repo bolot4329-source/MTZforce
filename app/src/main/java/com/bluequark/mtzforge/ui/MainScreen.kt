@@ -6,7 +6,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -24,17 +23,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -65,13 +69,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.produceState
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import com.bluequark.mtzforge.core.Raster
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,34 +78,39 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.bluequark.mtzforge.AndroidPng
+import com.bluequark.mtzforge.IconFilter
 import com.bluequark.mtzforge.IconItem
 import com.bluequark.mtzforge.MainViewModel
 import com.bluequark.mtzforge.Origin
 import com.bluequark.mtzforge.SysViewModel
+import com.bluequark.mtzforge.ThemeApply
+import com.bluequark.mtzforge.ThemeKeeperService
+import com.bluequark.mtzforge.ThemeManagerStatus
 import com.bluequark.mtzforge.UiState
-import com.bluequark.mtzforge.core.IconRecolor
-import com.bluequark.mtzforge.core.ThemePalette
 import com.bluequark.mtzforge.colorMap
+import com.bluequark.mtzforge.core.IconRecolor
 import com.bluequark.mtzforge.core.PsdReader
+import com.bluequark.mtzforge.core.Raster
+import com.bluequark.mtzforge.core.ThemePalette
 import com.bluequark.mtzforge.toBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** Что перекрашиваем. */
 sealed class ColorTarget {
-    /** Цвет номер index у одного значка. */
     data class IconColor(val id: Long, val index: Int) : ColorTarget()
-    /** Цвет номер index у всех значков (0 — фон, 1 — логотип). */
     data class AllIndex(val index: Int) : ColorTarget()
-    /** Цвет темы source — во всех значках, где он встречается. */
     data class Theme(val source: Int) : ColorTarget()
-    /** Свой основной цвет, дополнительный подберётся сам. */
     data object PairMain : ColorTarget()
 }
 
@@ -116,8 +120,13 @@ fun colorRole(index: Int): String = when (index) { 0 -> "фон"; 1 -> "лого
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel()) {
+    val ctx = LocalContext.current
     val s by vm.state.collectAsState()
     val sys by sysVm.state.collectAsState()
+    val keeperRunning by ThemeKeeperService.running.collectAsState()
+    val statsVersion by ThemeApply.statsVersion.collectAsState()
+    val keeperStats = remember(keeperRunning, statsVersion) { ThemeApply.getKeeperStats(ctx) }
+
     var sysOpen by rememberSaveable { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     var selectedId by remember { mutableStateOf<Long?>(null) }
@@ -132,6 +141,11 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
     var showApply by remember { mutableStateOf(false) }
     val themePalette = remember(s.icons) { IconRecolor.themePalette(s.icons.map { it.colors }) }
     val gridState = rememberLazyGridState()
+
+    LifecycleResumeEffect(Unit) {
+        vm.refreshThemeStatus()
+        onPauseOrDispose { }
+    }
 
     val openPsd = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.loadPsd(uri)
@@ -159,7 +173,7 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
     LaunchedEffect(s.message, sysOpen) {
         val m = s.message
         if (m != null && !sysOpen) {
-            snackbar.showSnackbar(m, withDismissAction = true, duration = SnackbarDuration.Long)
+            snackbar.showSnackbar(m, withDismissAction = true, duration = SnackbarDuration.Short)
             vm.consumeMessage()
         }
     }
@@ -212,6 +226,12 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
                     }
                 },
                 actions = {
+                    StatusPill(
+                        themeStatus = s.themeStatus,
+                        keeperEnabled = keeperStats.enabled,
+                        keeperRunning = keeperStats.running,
+                        onClick = { showApply = true }
+                    )
                     Box {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, contentDescription = "Меню") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -220,7 +240,7 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
                             if (s.baseTitle != null) DropdownMenuItem(text = { Text("Убрать тему-основу") }, onClick = { menu = false; vm.clearBase() })
                             DropdownMenuItem(text = { Text("Добавить PNG") }, onClick = { menu = false; pickPngs.launch("image/*") })
                             DropdownMenuItem(text = { Text("Значки внутри приложений") }, onClick = { menu = false; sysOpen = true })
-                            DropdownMenuItem(text = { Text("Применение темы и проверка") }, onClick = { menu = false; showApply = true })
+                            DropdownMenuItem(text = { Text("Применение и защита темы") }, onClick = { menu = false; showApply = true })
                             DropdownMenuItem(text = { Text("Очистить всё") }, onClick = { menu = false; confirmClear = true })
                         }
                     }
@@ -231,6 +251,8 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
             if (s.icons.isNotEmpty() || sys.changedApps > 0) {
                 ExtendedFloatingActionButton(
                     onClick = { showExport = true },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
                     icon = { Icon(Icons.Default.Share, contentDescription = null) },
                     text = { Text("Собрать MTZ") }
                 )
@@ -246,6 +268,7 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
                     onPng = { pickPngs.launch("image/*") },
                     onMode = vm::setPsdMode,
                     onSys = { sysOpen = true },
+                    onOpenApply = { showApply = true },
                     sysChanged = sys.changedApps
                 )
             } else {
@@ -254,6 +277,8 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
                     labelOf = vm::appLabel,
                     theme = themePalette,
                     gridState = gridState,
+                    onSearch = vm::setSearchQuery,
+                    onFilter = vm::setFilter,
                     onThemeColor = { colorTarget = ColorTarget.Theme(it) },
                     onPairs = { showPairs = true },
                     onAllBg = { colorTarget = ColorTarget.AllIndex(0) },
@@ -344,7 +369,6 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
         )
     }
 
-    // ---- выбор приложения
     appPickerFor?.let { id ->
         AppPickerDialog(
             apps = s.apps,
@@ -377,9 +401,20 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
     if (showApply) {
         ApplyDialog(
             lastPath = s.lastThemePath,
+            themeStatus = s.themeStatus,
+            onRefreshStatus = vm::refreshThemeStatus,
             onReapply = { vm.reapplyLast() },
             onDiagnose = { showApply = false; vm.diagnose() },
             onDismiss = { showApply = false }
+        )
+    }
+
+    s.themeUpdateAlert?.let { alert ->
+        ThemeUpdateRequiredDialog(
+            info = alert,
+            lastPath = s.lastThemePath,
+            onDismiss = vm::dismissThemeUpdateAlert,
+            onOpenCenter = { showApply = true }
         )
     }
 
@@ -389,13 +424,12 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("Очистить всё?") },
-            text = { Text("Все значки и правки будут убраны из редактора. Сами файлы PSD/MTZ не трогаются.") },
+            text = { Text("Все значки, черновик и правки будут убраны из редактора. Сами файлы PSD/MTZ не трогаются.") },
             confirmButton = { TextButton(onClick = { confirmClear = false; vm.clearAll(); sysVm.clearAll() }) { Text("Очистить") } },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Отмена") } }
         )
     }
 
-    // ---- индикатор работы
     val busy = s.busy
     if (busy != null) {
         Dialog(
@@ -415,6 +449,53 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
     }
 }
 
+/** Компактная капсула состояния «Тем» и щита от сброса в верхней панели. */
+@Composable
+private fun StatusPill(
+    themeStatus: ThemeManagerStatus?,
+    keeperEnabled: Boolean,
+    keeperRunning: Boolean,
+    onClick: () -> Unit,
+) {
+    val themesBroken = themeStatus != null && themeStatus.installed && !themeStatus.directApplyAvailable
+    val dotColor: Color
+    val label: String
+    when {
+        themesBroken -> {
+            dotColor = Color(0xFFF59E0B)
+            label = "Темы"
+        }
+        keeperEnabled && keeperRunning -> {
+            dotColor = Color(0xFF22C55E)
+            label = "Щит"
+        }
+        keeperEnabled -> {
+            dotColor = Color(0xFFF59E0B)
+            label = "Щит !"
+        }
+        else -> {
+            dotColor = Color(0xFF94A3B8)
+            label = "Щит выкл"
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+            Text(label, style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
 @Composable
 private fun PsdModeRow(mode: PsdReader.Mode, onMode: (PsdReader.Mode) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
@@ -425,32 +506,68 @@ private fun PsdModeRow(mode: PsdReader.Mode, onMode: (PsdReader.Mode) -> Unit) {
 }
 
 @Composable
-private fun Welcome(s: UiState, onPsd: () -> Unit, onMtz: () -> Unit, onPng: () -> Unit, onMode: (PsdReader.Mode) -> Unit, onSys: () -> Unit, sysChanged: Int) {
+private fun Welcome(
+    s: UiState,
+    onPsd: () -> Unit,
+    onMtz: () -> Unit,
+    onPng: () -> Unit,
+    onMode: (PsdReader.Mode) -> Unit,
+    onSys: () -> Unit,
+    onOpenApply: () -> Unit,
+    sysChanged: Int,
+) {
+    val status = s.themeStatus
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (status != null && status.installed && !status.directApplyAvailable) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable(onClick = onOpenApply)
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Обновились системные «Темы» (${status.versionName ?: "новая версия"})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Text(
+                        if (status.isUpdatedSystemApp)
+                            "Прямое применение .mtz закрыто этим обновлением. Нажмите сюда, чтобы быстро откатить обновления «Тем»."
+                        else
+                            "В этой версии «Тем» закрыт прямой вход для .mtz. Нажмите, чтобы посмотреть детали.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+            }
+        }
         Text("Сборка темы значков для HyperOS", style = MaterialTheme.typography.headlineSmall)
         Text(
-            "1. Откройте PSD — каждый слой или группа станет значком. Назовите слои именами пакетов " +
-                    "(com.android.chrome) или названиями приложений — приложение подберётся само.\n" +
-                    "2. По желанию откройте готовую тему MTZ как основу — из неё возьмутся обои, шрифты и остальные значки.\n" +
-                    "3. Перекрашивайте фон и логотип по одному или всем сразу, меняйте любой значок на свой PNG.\n" +
-                    "4. Нажмите «Собрать MTZ».",
-            style = MaterialTheme.typography.bodyMedium
+            "1. Откройте PSD или готовую тему MTZ как основу — черновик сохраняется автоматически.\n" +
+                    "2. Перекрашивайте палитру целиком или по одному значку, добавляйте PNG и дорисовывайте.\n" +
+                    "3. Нажмите «Собрать MTZ» и включите «Щит», чтобы HyperOS не сбрасывала тему.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(4.dp))
-        Button(onClick = onPsd, modifier = Modifier.fillMaxWidth()) { Text("Открыть PSD") }
-        OutlinedButton(onClick = onMtz, modifier = Modifier.fillMaxWidth()) { Text("Открыть тему MTZ (основа)") }
+        Button(onClick = onMtz, modifier = Modifier.fillMaxWidth()) { Text("Открыть тему MTZ (основа)") }
+        FilledTonalButton(onClick = onPsd, modifier = Modifier.fillMaxWidth()) { Text("Открыть PSD") }
         OutlinedButton(onClick = onPng, modifier = Modifier.fillMaxWidth()) { Text("Добавить PNG-значки") }
         OutlinedButton(onClick = onSys, modifier = Modifier.fillMaxWidth()) {
             Text("Значки внутри приложений" + if (sysChanged > 0) " · изменено приложений: $sysChanged" else "")
         }
-        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onOpenApply, modifier = Modifier.fillMaxWidth()) {
+            Text("Применение и щит от сброса темы")
+        }
+        Spacer(Modifier.height(4.dp))
         Text("Как читать PSD", style = MaterialTheme.typography.titleSmall)
         PsdModeRow(s.psdMode, onMode)
         Text(
-            "«Как в Photoshop» — точная картинка со всеми эффектами (нужно сохранять PSD с «Максимальной совместимостью»). " +
+            "«Как в Photoshop» — точная картинка со всеми эффектами (сохраняйте PSD с «Максимальной совместимостью»). " +
                     "«По слоям» — если на холсте есть общий фон или значки наложены друг на друга.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -464,6 +581,8 @@ private fun Editor(
     labelOf: (String?) -> String?,
     theme: ThemePalette,
     gridState: LazyGridState,
+    onSearch: (String) -> Unit,
+    onFilter: (IconFilter) -> Unit,
     onThemeColor: (Int) -> Unit,
     onPairs: () -> Unit,
     onAllBg: () -> Unit,
@@ -476,6 +595,25 @@ private fun Editor(
     onSys: () -> Unit,
     sysChanged: Int,
 ) {
+    val q = s.searchQuery.trim().lowercase()
+    val modifiedCount = remember(s.icons, s.swaps) {
+        s.icons.count { it.modified || it.colorMap(s.swaps).isNotEmpty() }
+    }
+    val noPkgCount = remember(s.icons) { s.icons.count { it.pkg == null } }
+    val shown = remember(s.icons, s.swaps, s.filter, q, s.apps) {
+        s.icons.filter { item ->
+            val passFilter = when (s.filter) {
+                IconFilter.ALL -> true
+                IconFilter.MODIFIED -> item.modified || item.colorMap(s.swaps).isNotEmpty()
+                IconFilter.UNMATCHED -> item.pkg == null
+            }
+            if (!passFilter) return@filter false
+            if (q.isEmpty()) return@filter true
+            val lbl = labelOf(item.pkg)?.lowercase() ?: ""
+            lbl.contains(q) || item.name.lowercase().contains(q) || (item.pkg?.lowercase()?.contains(q) == true)
+        }
+    }
+
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
@@ -491,23 +629,64 @@ private fun Editor(
             AssistChip(onClick = onSys, label = { Text("Внутри приложений" + if (sysChanged > 0) " ($sysChanged)" else "") }, leadingIcon = { Icon(Icons.Default.Edit, null, Modifier.size(18.dp)) })
         }
         ThemeBar(theme, s.swaps, onThemeColor)
-        val noPkg = s.icons.count { it.pkg == null }
-        Text(
-            "Значков: ${s.icons.size}" + (if (noPkg > 0) " · без приложения: $noPkg (красные — нажмите и выберите приложение)" else ""),
-            style = MaterialTheme.typography.labelMedium,
-            color = if (noPkg > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+        OutlinedTextField(
+            value = s.searchQuery,
+            onValueChange = onSearch,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            placeholder = { Text("Поиск значка или пакета…") },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
+            trailingIcon = {
+                if (s.searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onSearch("") }) {
+                        Icon(Icons.Default.Close, contentDescription = "Очистить поиск", modifier = Modifier.size(18.dp))
+                    }
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp)
         )
-        LazyVerticalGrid(
-            state = gridState,
-            columns = GridCells.Adaptive(84.dp),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 100.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxSize()
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(s.icons, key = { it.id }) { item ->
-                IconCell(item, labelOf(item.pkg), s.swaps) { onClick(item) }
+            FilterChip(
+                selected = s.filter == IconFilter.ALL,
+                onClick = { onFilter(IconFilter.ALL) },
+                label = { Text("Все (${s.icons.size})") }
+            )
+            FilterChip(
+                selected = s.filter == IconFilter.MODIFIED,
+                onClick = { onFilter(IconFilter.MODIFIED) },
+                label = { Text("Изменённые ($modifiedCount)") }
+            )
+            if (noPkgCount > 0 || s.filter == IconFilter.UNMATCHED) {
+                FilterChip(
+                    selected = s.filter == IconFilter.UNMATCHED,
+                    onClick = { onFilter(IconFilter.UNMATCHED) },
+                    label = { Text("Без приложения ($noPkgCount)") }
+                )
+            }
+        }
+        if (shown.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    "По этому фильтру значков не нашлось",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Adaptive(84.dp),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 100.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(shown, key = { it.id }) { item ->
+                    IconCell(item, labelOf(item.pkg), s.swaps) { onClick(item) }
+                }
             }
         }
     }
@@ -515,9 +694,12 @@ private fun Editor(
 
 @Composable
 private fun IconCell(item: IconItem, label: String?, swaps: Map<Int, Int>, onClick: () -> Unit) {
-    val map = item.colorMap(swaps)
-    val bmp = remember(item.thumb, item.colors, map) {
-        IconRecolor.recolor(item.thumb, item.colors, map).toBitmap().asImageBitmap()
+    val map = remember(item.id, item.overrides, swaps) { item.colorMap(swaps) }
+    val baseBmp = remember(item.thumb) { item.thumb.toBitmap().asImageBitmap() }
+    val bmp by produceState(initialValue = baseBmp, key1 = item.thumb, key2 = item.colors, key3 = map) {
+        value = if (map.isEmpty()) baseBmp else withContext(Dispatchers.Default) {
+            IconRecolor.recolor(item.thumb, item.colors, map).toBitmap().asImageBitmap()
+        }
     }
     Column(
         Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(4.dp),
@@ -537,15 +719,6 @@ private fun IconCell(item: IconItem, label: String?, swaps: Map<Int, Int>, onCli
 }
 
 @Composable
-private fun Swatch(c: Int?) {
-    Box(
-        Modifier.size(18.dp).clip(RoundedCornerShape(5.dp))
-            .background(if (c != null) Color(c) else Color.Transparent)
-            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(5.dp))
-    )
-}
-
-@Composable
 private fun IconDetails(
     item: IconItem,
     label: String?,
@@ -558,7 +731,7 @@ private fun IconDetails(
     onRemove: () -> Unit,
 ) {
     val src = remember(item.source) { AndroidPng.decode(item.source) }
-    val map = item.colorMap(swaps)
+    val map = remember(item.id, item.overrides, swaps) { item.colorMap(swaps) }
     val big = remember(src, item.colors, map) {
         IconRecolor.recolor(src, item.colors, map).toBitmap().asImageBitmap()
     }
@@ -574,7 +747,7 @@ private fun IconDetails(
                     color = if (item.pkg == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    "Слой: ${item.name} · ${item.origin.title}" + (if (item.autoMatched) " · приложение подобрано автоматически" else ""),
+                    "Слой: ${item.name} · ${item.origin.title}" + (if (item.autoMatched) " · подобрано автоматически" else ""),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -625,6 +798,7 @@ private fun ExportDialog(
 ) {
     val withPkg = s.icons.count { it.pkg != null }
     val noPkg = s.icons.size - withPkg
+    val themesBroken = s.themeStatus != null && s.themeStatus.installed && !s.themeStatus.directApplyAvailable
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Собрать MTZ") },
@@ -649,6 +823,13 @@ private fun ExportDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = if (noPkg > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (themesBroken) {
+                    Text(
+                        "Внимание: текущая версия «Тем» (${s.themeStatus?.versionName ?: ""}) закрыла прямой импорт. Файл сохранится в Загрузки/${ThemeApply.FOLDER}, и появится подсказка для отката обновления «Тем».",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
             }
         },
         confirmButton = { TextButton(onClick = onApply, enabled = withPkg > 0 || sysChanged > 0) { Text("Собрать и применить") } },
