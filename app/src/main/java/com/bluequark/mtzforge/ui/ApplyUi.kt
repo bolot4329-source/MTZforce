@@ -237,11 +237,19 @@ fun ApplyDialog(
                             style = MaterialTheme.typography.labelMedium
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { ThemeApply.requestBattery(ctx) }, modifier = Modifier.weight(1f)) {
-                                Text(if (battery) "Батарея ✓" else "Батарея")
+                            OutlinedButton(
+                                onClick = { ThemeApply.requestBattery(ctx) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                            ) {
+                                Text(if (battery) "Батарея ✓" else "Батарея", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            OutlinedButton(onClick = { ThemeApply.openAutostart(ctx) }, modifier = Modifier.weight(1f)) {
-                                Text("Автозапуск")
+                            OutlinedButton(
+                                onClick = { ThemeApply.openAutostart(ctx) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                            ) {
+                                Text("Автозапуск", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         Text(
