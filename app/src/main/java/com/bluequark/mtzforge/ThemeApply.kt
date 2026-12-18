@@ -46,10 +46,27 @@ data class ThemeManagerStatus(
     val shizukuInstalled: Boolean,
 )
 
-/** Результат попытки открыть собранный .mtz в системном приложении «Темы». */
+/** Чего не хватает для применения значков через тему-донора на HyperOS 4. */
+enum class DonorSetupReason {
+    SHIZUKU_NOT_INSTALLED,
+    SHIZUKU_NOT_RUNNING,
+    SHIZUKU_NEEDS_PERMISSION,
+    NO_DONOR_THEMES,
+}
+
+/** Результат попытки применить собранный .mtz в системном приложении «Темы». */
 sealed class ApplyResult {
     data object Opened : ApplyResult()
-    data class ThemesUpdatedNoApi(val versionName: String?, val canUninstallUpdates: Boolean) : ApplyResult()
+    data class DonorPrepared(
+        val donorTitle: String,
+        val openedCustomize: Boolean,
+        val hasSystemModules: Boolean,
+    ) : ApplyResult()
+    data class ThemesUpdatedNoApi(
+        val versionName: String?,
+        val canUninstallUpdates: Boolean,
+        val donorReason: DonorSetupReason? = null,
+    ) : ApplyResult()
     data object ThemesNotInstalled : ApplyResult()
     data class Failed(val reason: String) : ApplyResult()
 }
@@ -230,6 +247,19 @@ object ThemeApply {
     fun openThemesApp(ctx: Context): Boolean {
         val launch = ctx.packageManager.getLaunchIntentForPackage(THEME_PKG) ?: return false
         return tryStart(ctx, launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    /** Открывает экран «Компоненты» (Настройка темы) в приложении «Темы», где выбираются «Значки». */
+    fun openCustomizeThemes(ctx: Context): Boolean {
+        val deeplink = Intent(Intent.ACTION_VIEW, Uri.parse("theme://zhuti.xiaomi.com/customize"))
+            .setPackage(THEME_PKG)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (tryStart(ctx, deeplink)) return true
+        val direct = Intent()
+            .setComponent(ComponentName(THEME_PKG, "com.android.thememanager.mine.local.customize.ComponentActivity"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (tryStart(ctx, direct)) return true
+        return openThemesApp(ctx)
     }
 
     /** Открывает GetApps, чтобы отключить автообновление «Тем». */

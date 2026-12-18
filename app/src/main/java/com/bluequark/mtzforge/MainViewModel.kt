@@ -18,6 +18,11 @@ import com.bluequark.mtzforge.core.MtzTheme
 import com.bluequark.mtzforge.core.PsdReader
 import com.bluequark.mtzforge.core.Raster
 import com.bluequark.mtzforge.core.ThemeIcon
+import com.bluequark.mtzforge.shizuku.DonorOpResult
+import com.bluequark.mtzforge.shizuku.DonorTheme
+import com.bluequark.mtzforge.shizuku.ShizukuDonorManager
+import com.bluequark.mtzforge.shizuku.ShizukuState
+import com.bluequark.mtzforge.shizuku.ShizukuStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -96,6 +101,12 @@ data class UiState(
     val filter: IconFilter = IconFilter.ALL,
     val themeStatus: ThemeManagerStatus? = null,
     val themeUpdateAlert: ApplyResult.ThemesUpdatedNoApi? = null,
+    val shizukuStatus: ShizukuStatus = ShizukuStatus(ShizukuState.NOT_INSTALLED),
+    val donors: List<DonorTheme> = emptyList(),
+    val selectedDonorId: String? = null,
+    val donorsLoading: Boolean = false,
+    val donorsError: String? = null,
+    val donorPreparedAlert: ApplyResult.DonorPrepared? = null,
 )
 
 /** Строка проверки: что система показывает сейчас и что в нашей теме. */
@@ -103,7 +114,12 @@ class DiagRow(val title: String, val where: String, val system: ImageBitmap?, va
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val _state = MutableStateFlow(UiState(lastThemePath = ThemeApply.getLastThemePath(app)))
+    private val _state = MutableStateFlow(
+        UiState(
+            lastThemePath = ThemeApply.getLastThemePath(app),
+            selectedDonorId = ShizukuDonorManager.getSelectedDonorId(app),
+        )
+    )
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var nextId = 1L
@@ -114,8 +130,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
 
     init {
+        ShizukuDonorManager.init(app)
         refreshThemeStatus()
         ThemeApply.ensureKeeper(app)
+        viewModelScope.launch {
+            ShizukuDonorManager.status.collect { st ->
+                val prev = _state.value.shizukuStatus
+                _state.update { it.copy(shizukuStatus = st) }
+                if (st.isReady && (!prev.isReady || _state.value.donors.isEmpty())) {
+                    refreshDonors()
+                } else if (!st.isReady) {
+                    _state.update { it.copy(donors = emptyList(), donorsError = null, donorsLoading = false) }
+                }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) { loadApps() }
         restoreDraft()
     }
@@ -123,10 +151,68 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun consumeMessage() = _state.update { it.copy(message = null) }
     fun consumeOpenItem() = _state.update { it.copy(openItemId = null) }
     fun dismissThemeUpdateAlert() = _state.update { it.copy(themeUpdateAlert = null) }
+    fun dismissDonorPreparedAlert() = _state.update { it.copy(donorPreparedAlert = null) }
 
     fun refreshThemeStatus() {
         val status = ThemeApply.inspectThemeManager(ctx)
-        _state.update { it.copy(themeStatus = status) }
+        val shizuku = ShizukuDonorManager.refreshStatus(ctx)
+        _state.update { it.copy(themeStatus = status, shizukuStatus = shizuku) }
+        if (shizuku.isReady && !status.directApplyAvailable && _state.value.donors.isEmpty() && !_state.value.donorsLoading) {
+            refreshDonors()
+        }
+    }
+
+    fun requestShizukuPermission() {
+        if (!ShizukuDonorManager.requestPermission()) {
+            _state.update { it.copy(message = "Сначала запустите Shizuku через «Отладку по Wi-Fi»") }
+        }
+    }
+
+    fun refreshDonors() {
+        viewModelScope.launch {
+            val st = ShizukuDonorManager.refreshStatus(ctx)
+            if (!st.isReady) {
+                _state.update { it.copy(shizukuStatus = st, donors = emptyList(), donorsLoading = false, donorsError = null) }
+                return@launch
+            }
+            _state.update { it.copy(donorsLoading = true, donorsError = null) }
+            val (list, err) = ShizukuDonorManager.listDonors(ctx)
+            val saved = _state.value.selectedDonorId ?: ShizukuDonorManager.getSelectedDonorId(ctx)
+            val picked = list.firstOrNull { it.localId == saved }?.localId ?: list.firstOrNull()?.localId
+            if (picked != null && picked != saved) {
+                ShizukuDonorManager.saveSelectedDonorId(ctx, picked)
+            }
+            _state.update {
+                it.copy(
+                    donors = list,
+                    selectedDonorId = picked,
+                    donorsLoading = false,
+                    donorsError = err,
+                )
+            }
+        }
+    }
+
+    fun selectDonor(localId: String) {
+        ShizukuDonorManager.saveSelectedDonorId(ctx, localId)
+        _state.update { it.copy(selectedDonorId = localId) }
+    }
+
+    fun restoreDonor(localId: String) = task("Восстанавливаю оригинал темы…") {
+        val donor = _state.value.donors.firstOrNull { it.localId == localId }
+        when (val res = ShizukuDonorManager.restoreDonorIcons(ctx, localId)) {
+            is DonorOpResult.Ok -> {
+                refreshDonors()
+                _state.update {
+                    it.copy(
+                        message = "Оригинальные значки «${donor?.title ?: "донора"}» восстановлены. Примените их в «Темах»."
+                    )
+                }
+            }
+            is DonorOpResult.Error -> {
+                _state.update { it.copy(message = "Не удалось восстановить: ${res.message}") }
+            }
+        }
     }
 
     fun setSearchQuery(q: String) = _state.update { it.copy(searchQuery = q) }
@@ -593,63 +679,148 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(message = summary(b, "Готово!")) }
     }
 
-    /** Собрать, положить в «Загрузки/MTZ Forge» и сразу открыть в «Темах». */
+    /** Собрать, положить в «Загрузки/MTZ Forge» и сразу применить (напрямую или через Shizuku-донора на HyperOS 4). */
     fun exportAndApply(sys: SysViewModel) = task("Собираю MTZ…") {
         var built: Built? = null
         val path = ThemeApply.saveToDownloads(ctx, _state.value.title) { out -> built = buildTheme(out, sys) }
-        val result = ThemeApply.apply(ctx, path)
-        val status = ThemeApply.inspectThemeManager(ctx)
         val b = built
         val baseMsg = if (b != null) summary(b, "Сохранено в Загрузки/${ThemeApply.FOLDER}.") else "Тема сохранена."
-        when (result) {
-            ApplyResult.Opened -> {
-                _state.update {
-                    it.copy(
-                        lastThemePath = path,
-                        themeStatus = status,
-                        message = "$baseMsg\nОткрываю «Темы» — подтвердите применение."
-                    )
-                }
-            }
-            is ApplyResult.ThemesUpdatedNoApi -> {
-                _state.update {
-                    it.copy(
-                        lastThemePath = path,
-                        themeStatus = status,
-                        themeUpdateAlert = result,
-                        message = baseMsg
-                    )
-                }
-            }
-            ApplyResult.ThemesNotInstalled -> {
-                _state.update {
-                    it.copy(
-                        lastThemePath = path,
-                        themeStatus = status,
-                        message = "$baseMsg\nНа телефоне не найдено системное приложение Xiaomi «Темы»."
-                    )
-                }
-            }
-            is ApplyResult.Failed -> {
-                _state.update {
-                    it.copy(
-                        lastThemePath = path,
-                        themeStatus = status,
-                        message = "$baseMsg\nНе удалось открыть «Темы»: ${result.reason}"
-                    )
-                }
-            }
-        }
+        applySavedTheme(path, baseMsg, hasSystemModules = (b?.modules ?: 0) > 0)
     }
 
     fun reapplyLast() {
         val p = _state.value.lastThemePath ?: return
+        task("Применяю последнюю тему…") {
+            applySavedTheme(p, baseMsg = null, hasSystemModules = false)
+        }
+    }
+
+    private suspend fun applySavedTheme(path: String, baseMsg: String?, hasSystemModules: Boolean) {
         val status = ThemeApply.inspectThemeManager(ctx)
-        when (val r = ThemeApply.apply(ctx, p)) {
-            ApplyResult.Opened -> _state.update { it.copy(themeStatus = status) }
-            is ApplyResult.ThemesUpdatedNoApi -> _state.update { it.copy(themeStatus = status, themeUpdateAlert = r) }
-            ApplyResult.ThemesNotInstalled -> _state.update { it.copy(themeStatus = status, message = "Системное приложение «Темы» не найдено") }
-            is ApplyResult.Failed -> _state.update { it.copy(themeStatus = status, message = "Не удалось открыть «Темы»: ${r.reason}") }
+        val shizuku = ShizukuDonorManager.refreshStatus(ctx)
+        if (!status.installed) {
+            _state.update {
+                it.copy(
+                    lastThemePath = path,
+                    themeStatus = status,
+                    shizukuStatus = shizuku,
+                    message = listOfNotNull(baseMsg, "На телефоне не найдено системное приложение Xiaomi «Темы».").joinToString("\n")
+                )
+            }
+            return
+        }
+        if (status.directApplyAvailable) {
+            when (val result = ThemeApply.apply(ctx, path)) {
+                ApplyResult.Opened -> {
+                    _state.update {
+                        it.copy(
+                            lastThemePath = path,
+                            themeStatus = status,
+                            shizukuStatus = shizuku,
+                            message = listOfNotNull(baseMsg, "Открываю «Темы» — подтвердите применение.").joinToString("\n")
+                        )
+                    }
+                }
+                is ApplyResult.ThemesUpdatedNoApi -> {
+                    _state.update {
+                        it.copy(
+                            lastThemePath = path,
+                            themeStatus = status,
+                            shizukuStatus = shizuku,
+                            themeUpdateAlert = result,
+                            message = baseMsg
+                        )
+                    }
+                }
+                is ApplyResult.Failed -> {
+                    _state.update {
+                        it.copy(
+                            lastThemePath = path,
+                            themeStatus = status,
+                            shizukuStatus = shizuku,
+                            message = listOfNotNull(baseMsg, "Не удалось открыть «Темы»: ${result.reason}").joinToString("\n")
+                        )
+                    }
+                }
+                else -> { }
+            }
+            return
+        }
+
+        // ---- Режим HyperOS 4 (нет ApplyThemeForScreenshot): применяем через Shizuku и тему-донора.
+        if (!shizuku.isReady) {
+            val reason = when (shizuku.state) {
+                ShizukuState.NOT_INSTALLED -> DonorSetupReason.SHIZUKU_NOT_INSTALLED
+                ShizukuState.NOT_RUNNING -> DonorSetupReason.SHIZUKU_NOT_RUNNING
+                ShizukuState.NEEDS_PERMISSION -> DonorSetupReason.SHIZUKU_NEEDS_PERMISSION
+                ShizukuState.READY -> DonorSetupReason.NO_DONOR_THEMES
+            }
+            _state.update {
+                it.copy(
+                    lastThemePath = path,
+                    themeStatus = status,
+                    shizukuStatus = shizuku,
+                    themeUpdateAlert = ApplyResult.ThemesUpdatedNoApi(status.versionName, status.isUpdatedSystemApp, reason),
+                    message = baseMsg
+                )
+            }
+            return
+        }
+
+        var donors = _state.value.donors
+        if (donors.isEmpty()) {
+            _state.update { it.copy(busy = "Ищу тему-донора в «Темах»…") }
+            val (loaded, err) = ShizukuDonorManager.listDonors(ctx)
+            donors = loaded
+            val saved = _state.value.selectedDonorId ?: ShizukuDonorManager.getSelectedDonorId(ctx)
+            val picked = donors.firstOrNull { it.localId == saved }?.localId ?: donors.firstOrNull()?.localId
+            if (picked != null) ShizukuDonorManager.saveSelectedDonorId(ctx, picked)
+            _state.update { it.copy(donors = donors, selectedDonorId = picked, donorsError = err) }
+        }
+
+        val donor = donors.firstOrNull { it.localId == _state.value.selectedDonorId } ?: donors.firstOrNull()
+        if (donor == null) {
+            _state.update {
+                it.copy(
+                    lastThemePath = path,
+                    themeStatus = status,
+                    shizukuStatus = shizuku,
+                    themeUpdateAlert = ApplyResult.ThemesUpdatedNoApi(
+                        status.versionName,
+                        status.isUpdatedSystemApp,
+                        DonorSetupReason.NO_DONOR_THEMES
+                    ),
+                    message = baseMsg
+                )
+            }
+            return
+        }
+
+        _state.update { it.copy(busy = "Записываю значки в «${donor.title}»…") }
+        when (val op = ShizukuDonorManager.applyIconsToDonor(ctx, donor.localId, path)) {
+            is DonorOpResult.Ok -> {
+                val opened = ThemeApply.openCustomizeThemes(ctx)
+                refreshDonors()
+                _state.update {
+                    it.copy(
+                        lastThemePath = path,
+                        themeStatus = status,
+                        shizukuStatus = shizuku,
+                        donorPreparedAlert = ApplyResult.DonorPrepared(donor.title, opened, hasSystemModules),
+                        message = baseMsg
+                    )
+                }
+            }
+            is DonorOpResult.Error -> {
+                _state.update {
+                    it.copy(
+                        lastThemePath = path,
+                        themeStatus = status,
+                        shizukuStatus = shizuku,
+                        message = listOfNotNull(baseMsg, "Ошибка Shizuku: ${op.message}").joinToString("\n")
+                    )
+                }
+            }
         }
     }
 

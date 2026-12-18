@@ -26,8 +26,8 @@ android {
         targetSdk = 35
         // versionCode должен быть СТРОГО больше, чем у любой ранее загруженной
         // в RuStore версии (отклонённые модерацией тоже считаются).
-        versionCode = 55
-        versionName = "5.5"
+        versionCode = 56
+        versionName = "6.0"
     }
 
     signingConfigs {
@@ -59,6 +59,7 @@ android {
     }
     buildFeatures {
         compose = true
+        aidl = true
     }
     lint {
         checkReleaseBuilds = false
@@ -78,5 +79,7 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
     testImplementation(libs.junit)
 }

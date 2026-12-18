@@ -5,9 +5,13 @@ import com.bluequark.mtzforge.core.ModuleIcon
 import com.bluequark.mtzforge.core.MtzTheme
 import com.bluequark.mtzforge.core.Raster
 import com.bluequark.mtzforge.core.ThemeIcon
+import com.bluequark.mtzforge.shizuku.DonorMetaParser
+import com.bluequark.mtzforge.shizuku.DonorOpResult
+import com.bluequark.mtzforge.shizuku.DonorTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -115,5 +119,70 @@ class MtzForgeCoreTest {
     fun sanitizeFileNameReplacesIllegalCharacters() {
         assertEquals("theme", ThemeApply.sanitizeFileName("   "))
         assertEquals("Blue_Quark_2_0", ThemeApply.sanitizeFileName("Blue/Quark:2*0"))
+    }
+
+    @Test
+    fun donorMetaParserParsesHyperOs4MrmAndRejectsUnsafeIds() {
+        val mrm = """
+            {
+              "localId": "927d5573-b4be-4e90-a2af-92ebe407cb22",
+              "onlineId": null,
+              "assemblyId": "535714a8-2112-4ff9-94ce-65f2b214c013",
+              "productId": "535714a8-2112-4ff9-94ce-65f2b214c013",
+              "hash": "a249c2c2f90af5d5afd039ddfae173493d55fed7",
+              "platform": 17,
+              "size": 2257560,
+              "authors": {"en_US": "Teni", "fallback": "Teni"},
+              "titles": {"en_US": "Moonlit Santa", "ru_RU": "Лунный Санта"},
+              "descriptions": {"en_US": "Line 1\nLine 2 \"quoted\""}
+            }
+        """.trimIndent()
+        val parsed = DonorMetaParser.parseMrm(mrm)
+        assertNotNull(parsed)
+        assertEquals("927d5573-b4be-4e90-a2af-92ebe407cb22", parsed!!.localId)
+        assertEquals("535714a8-2112-4ff9-94ce-65f2b214c013", parsed.productId)
+        assertEquals("Лунный Санта", parsed.title)
+        assertEquals("Teni", parsed.author)
+        assertEquals("a249c2c2f90af5d5afd039ddfae173493d55fed7", parsed.originalHash)
+        assertEquals(17, parsed.platform)
+
+        // Неподписанные локальные темы (без productId/assemblyId) и опасные пути отклоняются
+        assertNull(DonorMetaParser.parseMrm("""{"localId":"1111-2222","productId":null,"assemblyId":null}"""))
+        assertNull(DonorMetaParser.parseMrm("""{"localId":"../etc/passwd","productId":"535714a8-2112"}"""))
+        assertFalse(DonorMetaParser.isSafeId("../bad"))
+        assertTrue(DonorMetaParser.isSafeId("927d5573-b4be-4e90-a2af-92ebe407cb22"))
+    }
+
+    @Test
+    fun donorMetaParserRoundTripsJsonAndOpResponses() {
+        val sample = listOf(
+            DonorTheme(
+                localId = "927d5573-b4be-4e90-a2af-92ebe407cb22",
+                productId = "535714a8-2112-4ff9-94ce-65f2b214c013",
+                title = "Moonlit \"Santa\"",
+                author = "Teni",
+                originalHash = "a249c2c2",
+                currentHash = "08f839e9",
+                currentSize = 26443031L,
+                platform = 17,
+                patched = true,
+                hasBackup = true,
+            )
+        )
+        val encoded = DonorMetaParser.encodeDonorsResponse(sample)
+        val (decoded, err) = DonorMetaParser.decodeDonorsResponse(encoded)
+        assertNull(err)
+        assertEquals(sample, decoded)
+
+        val (emptyList, errMsg) = DonorMetaParser.decodeDonorsResponse(
+            DonorMetaParser.encodeDonorsResponse(emptyList(), "Папка не найдена")
+        )
+        assertTrue(emptyList.isEmpty())
+        assertEquals("Папка не найдена", errMsg)
+
+        val ok = DonorMetaParser.parseOpResponse("OK:26443031:08f839e9f4d35cea")
+        assertEquals(DonorOpResult.Ok(26443031L, "08f839e9f4d35cea"), ok)
+        val fail = DonorMetaParser.parseOpResponse("ERR:Нет прав")
+        assertEquals(DonorOpResult.Error("Нет прав"), fail)
     }
 }

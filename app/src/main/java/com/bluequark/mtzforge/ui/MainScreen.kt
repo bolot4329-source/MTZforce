@@ -228,6 +228,7 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
                 actions = {
                     StatusPill(
                         themeStatus = s.themeStatus,
+                        hyperOs4Ready = s.shizukuStatus.isReady && s.donors.isNotEmpty(),
                         keeperEnabled = keeperStats.enabled,
                         keeperRunning = keeperStats.running,
                         onClick = { showApply = true }
@@ -402,10 +403,26 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
         ApplyDialog(
             lastPath = s.lastThemePath,
             themeStatus = s.themeStatus,
+            shizukuStatus = s.shizukuStatus,
+            donors = s.donors,
+            selectedDonorId = s.selectedDonorId,
+            donorsLoading = s.donorsLoading,
+            donorsError = s.donorsError,
             onRefreshStatus = vm::refreshThemeStatus,
-            onReapply = { vm.reapplyLast() },
+            onRefreshDonors = vm::refreshDonors,
+            onRequestShizuku = vm::requestShizukuPermission,
+            onSelectDonor = vm::selectDonor,
+            onRestoreDonor = vm::restoreDonor,
+            onReapply = { showApply = false; vm.reapplyLast() },
             onDiagnose = { showApply = false; vm.diagnose() },
             onDismiss = { showApply = false }
+        )
+    }
+
+    s.donorPreparedAlert?.let { prepared ->
+        DonorPreparedDialog(
+            info = prepared,
+            onDismiss = vm::dismissDonorPreparedAlert,
         )
     }
 
@@ -413,6 +430,7 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
         ThemeUpdateRequiredDialog(
             info = alert,
             lastPath = s.lastThemePath,
+            onRequestShizuku = vm::requestShizukuPermission,
             onDismiss = vm::dismissThemeUpdateAlert,
             onOpenCenter = { showApply = true }
         )
@@ -453,17 +471,18 @@ fun MainScreen(vm: MainViewModel = viewModel(), sysVm: SysViewModel = viewModel(
 @Composable
 private fun StatusPill(
     themeStatus: ThemeManagerStatus?,
+    hyperOs4Ready: Boolean,
     keeperEnabled: Boolean,
     keeperRunning: Boolean,
     onClick: () -> Unit,
 ) {
-    val themesBroken = themeStatus != null && themeStatus.installed && !themeStatus.directApplyAvailable
+    val themesNeedSetup = themeStatus != null && themeStatus.installed && !themeStatus.directApplyAvailable && !hyperOs4Ready
     val dotColor: Color
     val label: String
     when {
-        themesBroken -> {
+        themesNeedSetup -> {
             dotColor = Color(0xFFF59E0B)
-            label = "Темы"
+            label = "HyperOS 4"
         }
         keeperEnabled && keeperRunning -> {
             dotColor = Color(0xFF22C55E)
@@ -517,11 +536,12 @@ private fun Welcome(
     sysChanged: Int,
 ) {
     val status = s.themeStatus
+    val hyperOs4Ready = s.shizukuStatus.isReady && s.donors.isNotEmpty()
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (status != null && status.installed && !status.directApplyAvailable) {
+        if (status != null && status.installed && !status.directApplyAvailable && !hyperOs4Ready) {
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -529,16 +549,16 @@ private fun Welcome(
             ) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        "Обновились системные «Темы» (${status.versionName ?: "новая версия"})",
+                        "Режим HyperOS 4 (${status.versionName ?: "новые «Темы»"})",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
                     Text(
                         if (status.isUpdatedSystemApp)
-                            "Прямое применение .mtz закрыто этим обновлением. Нажмите сюда, чтобы быстро откатить обновления «Тем»."
+                            "Прямой запуск .mtz закрыт обновлением «Тем». Нажмите сюда, чтобы откатить «Темы» или подключить Shizuku и тему-донора."
                         else
-                            "В этой версии «Тем» закрыт прямой вход для .mtz. Нажмите, чтобы посмотреть детали.",
+                            "Подключите Shizuku и выберите бесплатную тему-донора — так значки применяются на HyperOS 4 без root.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
